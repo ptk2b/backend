@@ -205,13 +205,28 @@ class FingerprintDeviceApiController extends Controller
         $periode = $request->input('periode');
         $storeData = $request->input('store');
 
-        // Simpan snapshot JSON lengkap ke storage agar dapat ditarik instan oleh device / PC lain
+        $karyawan = $storeData['karyawan'] ?? [];
         $filename = "snapshot_{$device->code}_{$periode}.json";
+        $latestFilename = "snapshot_{$device->code}_latest.json";
         $path = storage_path('app/fingerprint_snapshots');
         if (!file_exists($path)) {
             mkdir($path, 0755, true);
         }
-        file_put_contents($path . '/' . $filename, json_encode($storeData));
+
+        $filePath = $path . '/' . $filename;
+        $latestPath = $path . '/' . $latestFilename;
+
+        // JANGAN menimpa file jika kiriman baru kosong (0 karyawan) sedangkan di server sudah ada data!
+        if (empty($karyawan) && (file_exists($filePath) || file_exists($latestPath))) {
+            return response()->json([
+                'status' => 'ignored',
+                'message' => "Snapshot kosong diabaikan agar data server {$device->name} tetap aman.",
+            ]);
+        }
+
+        $jsonStr = json_encode($storeData);
+        file_put_contents($filePath, $jsonStr);
+        file_put_contents($latestPath, $jsonStr);
 
         return response()->json([
             'status' => 'success',
@@ -228,13 +243,27 @@ class FingerprintDeviceApiController extends Controller
         $periode = $request->query('periode');
 
         $filename = "snapshot_{$device->code}_{$periode}.json";
+        $latestFilename = "snapshot_{$device->code}_latest.json";
         $filePath = storage_path("app/fingerprint_snapshots/{$filename}");
+        $latestPath = storage_path("app/fingerprint_snapshots/{$latestFilename}");
 
         if (!file_exists($filePath)) {
-            return response()->json([
-                'status' => 'error',
-                'message' => "Belum ada snapshot data server untuk {$device->name} periode {$periode}.",
-            ], 404);
+            if (file_exists($latestPath)) {
+                $filePath = $latestPath;
+            } else {
+                $glob = glob(storage_path("app/fingerprint_snapshots/snapshot_{$device->code}_*.json"));
+                if (!empty($glob)) {
+                    usort($glob, function ($a, $b) {
+                        return filemtime($b) - filemtime($a);
+                    });
+                    $filePath = $glob[0];
+                } else {
+                    return response()->json([
+                        'status' => 'error',
+                        'message' => "Belum ada snapshot data server untuk {$device->name}.",
+                    ], 404);
+                }
+            }
         }
 
         $content = json_decode(file_get_contents($filePath), true);
