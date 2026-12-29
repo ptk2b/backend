@@ -34,7 +34,7 @@ class FingerprintDeviceRekap extends Model
     protected function casts(): array
     {
         return [
-            'tanggal' => 'date',
+            'tanggal' => 'date:Y-m-d',
             'clock_in' => 'datetime',
             'clock_out' => 'datetime',
             'jam_kerja_eff' => 'decimal:2',

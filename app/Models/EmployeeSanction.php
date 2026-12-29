@@ -26,8 +26,8 @@ class EmployeeSanction extends Model
     ];
 
     protected $casts = [
-        'tanggal_sp'       => 'date',
-        'tanggal_berakhir' => 'date',
+        'tanggal_sp'       => 'date:Y-m-d',
+        'tanggal_berakhir' => 'date:Y-m-d',
     ];
 
     protected $appends = [

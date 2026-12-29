@@ -24,7 +24,7 @@ class RfuUnitRecord extends Model
     ];
 
     protected $casts = [
-        'tanggal_masuk' => 'date',
+        'tanggal_masuk' => 'date:Y-m-d',
         'estimation_datetime' => 'datetime',
         'completed_at' => 'datetime',
     ];

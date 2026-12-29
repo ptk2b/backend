@@ -88,10 +88,10 @@ class Employee extends Model
     ];
 
     protected $casts = [
-        'in'                            => 'date',
-        'outtoday'                      => 'date',
-        'tanggal_lahir'                 => 'date',
-        'tanggal_perkawinan_perceraian' => 'date',
+        'in'                            => 'date:Y-m-d',
+        'outtoday'                      => 'date:Y-m-d',
+        'tanggal_lahir'                 => 'date:Y-m-d',
+        'tanggal_perkawinan_perceraian' => 'date:Y-m-d',
         'usia'                          => 'integer',
     ];
 

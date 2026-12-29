@@ -23,7 +23,7 @@ class Career extends Model
     protected $casts = [
         'is_urgent'   => 'boolean',
         'is_active'   => 'boolean',
-        'closed_date' => 'date',
+        'closed_date' => 'date:Y-m-d',
     ];
 
     public function scopeActive(Builder $query): Builder
