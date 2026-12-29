@@ -1001,6 +1001,11 @@ class EmployeeApiController extends Controller
             }
         };
 
+        // Safe date-only reconciliation mode: only updates date fields on existing records
+        if ($request->boolean('dates_only')) {
+            return $this->syncDatesOnly($items, $parseDate);
+        }
+
         // -------------------------------------------------------------
         // STEP 1: CLASSIFY ALL ROWS (EMPLOYEE vs FAMILY)
         // -------------------------------------------------------------
@@ -1538,6 +1543,201 @@ class EmployeeApiController extends Controller
             'imported_employees'  => $importedEmployees,
             'updated_employees'   => $updatedEmployees,
             'imported_families'   => $importedFamilies,
+            'updated_families'    => $updatedFamilies,
+            'skipped'             => $skipped,
+            'error_details'       => $errorDetails,
+        ]);
+    }
+
+    /**
+     * Date-only sync from Excel: updates ONLY date columns on existing employees,
+     * contract histories, and family members without overwriting status, jabatan,
+     * contacts, or creating new rows.
+     */
+    private function syncDatesOnly(array $items, callable $parseDate): JsonResponse
+    {
+        $updatedEmployees = 0;
+        $unchangedEmployees = 0;
+        $updatedContracts = 0;
+        $updatedFamilies = 0;
+        $skipped = 0;
+        $errorDetails = [];
+
+        $empByNip = [];
+        $empByName = [];
+        $lastMatchedEmployee = null;
+
+        $findEmployee = function (string $nip, string $nik, string $nama): ?Employee {
+            if ($nip !== '') {
+                $emp = Employee::where('nip', $nip)->first();
+                if ($emp) return $emp;
+            }
+            if ($nik !== '') {
+                $emp = Employee::where('nik', $nik)->first();
+                if ($emp) return $emp;
+            }
+            if ($nama !== '') {
+                $matches = Employee::whereRaw('LOWER(TRIM(nama_lengkap)) = ?', [mb_strtolower($nama)])->get();
+                if ($matches->count() === 1) {
+                    return $matches->first();
+                }
+            }
+            return null;
+        };
+
+        $rawDateYmd = fn($val) => $val ? substr((string) $val, 0, 10) : null;
+
+        foreach ($items as $index => $row) {
+            $lineNum = $index + 1;
+            $nama = trim($row['nama_lengkap'] ?? $row['nama'] ?? '');
+            if ($nama === '') {
+                $skipped++;
+                continue;
+            }
+
+            $nip = trim($row['nip'] ?? '');
+            $nik = trim($row['nik'] ?? '');
+            $pisat = strtoupper(trim($row['pisat'] ?? $row['pisat_bpjs'] ?? ''));
+            $isExplicitFamily = !empty($row['is_family']) && in_array($row['is_family'], [true, 'true', 1, '1'], true);
+            $isExplicitEmployee = isset($row['is_family']) && in_array($row['is_family'], [false, 'false', 0, '0'], true);
+            $isPisatFamily = in_array($pisat, ['2', '3', '4', '2. SUAMI', '3. ISTRI', '4. ANAK', 'SUAMI', 'ISTRI', 'ANAK', '2 = SUAMI', '3 = ISTRI', '4 = ANAK'], true);
+
+            $isEmp = $isExplicitEmployee || (!$isExplicitFamily && !$isPisatFamily && ($nip !== '' || !empty($row['jabatan']) || !empty($row['in']) || $pisat === '1' || str_contains($pisat, 'PESERTA')));
+
+            if (!$isEmp) {
+                $parentEmp = null;
+                $parentNip = strtolower(trim($row['parent_nip'] ?? ''));
+                $parentName = mb_strtolower(trim($row['parent_name'] ?? ''));
+                if ($parentNip !== '' && isset($empByNip[$parentNip])) {
+                    $parentEmp = $empByNip[$parentNip];
+                } elseif ($parentName !== '' && isset($empByName[$parentName])) {
+                    $parentEmp = $empByName[$parentName];
+                } else {
+                    $parentEmp = $lastMatchedEmployee;
+                }
+
+                $famDob = $parseDate($row['tanggal_lahir'] ?? null);
+                if (!$parentEmp || !$famDob) {
+                    $skipped++;
+                    continue;
+                }
+
+                $family = null;
+                if ($nik !== '') {
+                    $family = EmployeeFamily::where('employee_id', $parentEmp->id)->where('nik', $nik)->first();
+                }
+                if (!$family) {
+                    $family = EmployeeFamily::where('employee_id', $parentEmp->id)
+                        ->whereRaw('LOWER(TRIM(nama_lengkap)) = ?', [mb_strtolower($nama)])
+                        ->first();
+                }
+                if (!$family) {
+                    $skipped++;
+                    continue;
+                }
+
+                if ($rawDateYmd($family->getRawOriginal('tanggal_lahir')) !== $famDob) {
+                    $family->update([
+                        'tanggal_lahir' => $famDob,
+                        'usia'          => Carbon::parse($famDob)->age,
+                    ]);
+                    $updatedFamilies++;
+                }
+                continue;
+            }
+
+            try {
+                $emp = $findEmployee($nip, $nik, $nama);
+                if (!$emp) {
+                    $skipped++;
+                    $errorDetails[] = "Baris {$lineNum} ({$nama}): tidak ditemukan di database (dilewati)";
+                    continue;
+                }
+
+                if ($nip !== '') $empByNip[strtolower($nip)] = $emp;
+                $empByName[mb_strtolower($nama)] = $emp;
+                $lastMatchedEmployee = $emp;
+
+                $incomingDates = [
+                    'in'                            => $parseDate($row['in'] ?? null),
+                    'outtoday'                      => $parseDate(array_key_exists('raw_outtoday', $row) ? $row['raw_outtoday'] : ($row['outtoday'] ?? null)),
+                    'tanggal_lahir'                 => $parseDate($row['tanggal_lahir'] ?? null),
+                    'tanggal_perkawinan_perceraian' => $parseDate($row['tanggal_perkawinan_perceraian'] ?? null),
+                ];
+
+                $updates = [];
+                foreach ($incomingDates as $field => $newVal) {
+                    if ($newVal !== null && $rawDateYmd($emp->getRawOriginal($field)) !== $newVal) {
+                        $updates[$field] = $newVal;
+                    }
+                }
+
+                if (isset($updates['tanggal_lahir'])) {
+                    $updates['usia'] = Carbon::parse($updates['tanggal_lahir'])->age;
+                }
+
+                if (!empty($updates)) {
+                    $emp->update($updates);
+                    $updatedEmployees++;
+                } else {
+                    $unchangedEmployees++;
+                }
+
+                // Update existing contract history dates only (skip synthesized fallback contracts)
+                if (!empty($row['contracts']) && is_array($row['contracts'])) {
+                    foreach ($row['contracts'] as $c) {
+                        if (!empty($c['is_fallback'])) continue;
+                        $kNum = (int) ($c['kontrak_ke'] ?? 0);
+                        $cStart = $parseDate($c['tanggal_mulai'] ?? null);
+                        $cEnd = $parseDate($c['tanggal_selesai'] ?? null);
+                        if ($kNum <= 0 || (!$cStart && !$cEnd)) continue;
+
+                        $history = ContractHistory::where('employee_id', $emp->id)
+                            ->where('kontrak_ke', $kNum)
+                            ->first();
+                        if (!$history) continue;
+
+                        $cUpdates = [];
+                        if ($cStart !== null && $rawDateYmd($history->getRawOriginal('tanggal_mulai')) !== $cStart) {
+                            $cUpdates['tanggal_mulai'] = $cStart;
+                        }
+                        if ($cEnd !== null && $rawDateYmd($history->getRawOriginal('tanggal_selesai')) !== $cEnd) {
+                            $cUpdates['tanggal_selesai'] = $cEnd;
+                        }
+                        if (!empty($cUpdates)) {
+                            $history->update($cUpdates);
+                            $updatedContracts++;
+                        }
+                    }
+                }
+            } catch (\Exception $e) {
+                $skipped++;
+                $errorDetails[] = "Baris {$lineNum} ({$nama}): " . $e->getMessage();
+            }
+        }
+
+        self::flushManpowerCache();
+
+        $parts = [];
+        if ($updatedEmployees > 0) $parts[] = "{$updatedEmployees} karyawan";
+        if ($updatedContracts > 0) $parts[] = "{$updatedContracts} riwayat kontrak";
+        if ($updatedFamilies > 0) $parts[] = "{$updatedFamilies} keluarga";
+
+        $msg = !empty($parts)
+            ? 'Sinkron tanggal selesai: ' . implode(', ', $parts) . ' diperbarui.'
+            : 'Semua tanggal yang cocok sudah sesuai, tidak ada yang diubah.';
+        if ($unchangedEmployees > 0) $msg .= " ({$unchangedEmployees} sudah sesuai)";
+        if ($skipped > 0) $msg .= " ({$skipped} dilewati)";
+
+        return response()->json([
+            'message'             => $msg,
+            'dates_only'          => true,
+            'imported'            => 0,
+            'imported_employees'  => 0,
+            'updated_employees'   => $updatedEmployees,
+            'unchanged_employees' => $unchangedEmployees,
+            'updated_contracts'   => $updatedContracts,
+            'imported_families'   => 0,
             'updated_families'    => $updatedFamilies,
             'skipped'             => $skipped,
             'error_details'       => $errorDetails,
